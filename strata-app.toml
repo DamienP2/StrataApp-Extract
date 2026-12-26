@@ -1,0 +1,39 @@
+id = "extract"
+name = "Strata Extract"
+version = "0.1.0"
+icon = "download"
+port = 8112
+access = "/strata/access"
+settings = "/strata/settings"
+
+[requires]
+core = ">=0.5.160, <1"
+
+[run]
+command = "bin/strata-extract"
+
+# Les vidéos extraites, et les fichiers de travail.
+[[storage]]
+id = "videos"
+name = "Vidéos"
+description = "Les vidéos extraites et leurs fichiers de travail."
+local = true
+rate = 60
+usage = "/strata/storage/videos"
+full = "/strata/storage/full"
+
+# Les serveurs de fichiers du Core où vont les vidéos ; Air et les autres plugins les y prennent.
+[sends]
+name = "Envoi des vidéos"
+
+[[rights]]
+id = "extract.access"
+group = "Extract"
+name = "Accès"
+default = true
+
+[[rights]]
+id = "extract.create"
+group = "Extract"
+name = "Extraire, envoyer et supprimer"
+default = true
