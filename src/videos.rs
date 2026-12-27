@@ -76,6 +76,8 @@ pub struct Video {
     pub error: String,
     pub sent: Vec<Sent>,
     pub by: String,
+    /// L'identifiant de qui l'a demandée (vide : d'avant qu'on le garde).
+    pub owner: String,
     pub at: i64,
     /// Le nom du fichier dans son dossier, sa taille, ce qu'il contient.
     pub file: String,
@@ -301,7 +303,7 @@ impl Videos {
 }
 
 /// Demande une vidéo.
-pub fn add(app: &App, a: Ask, by: String) -> Result<Video, String> {
+pub fn add(app: &App, a: Ask, me: &crate::user::User) -> Result<Video, String> {
     let url = crate::site::check(&a.url, app.local_sites)?;
     let p = app.core.profile(&a.profile)?;
     if a.start < 0.0 || !a.start.is_finite() || a.end.is_some_and(|e| !e.is_finite() || e - a.start < 0.04) {
@@ -336,7 +338,8 @@ pub fn add(app: &App, a: Ask, by: String) -> Result<Video, String> {
         start: a.start,
         end: a.end,
         sent,
-        by,
+        by: me.shown(),
+        owner: me.id.clone(),
         at: now_ms(),
         url,
         ..Video::default()

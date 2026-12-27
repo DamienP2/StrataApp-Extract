@@ -99,7 +99,7 @@ async fn me(State(s): State<Arc<App>>, headers: HeaderMap, me: User) -> Json<Val
     .flatten();
     Json(json!({
         "user": me,
-        "create": me.creates(),
+        "rights": user::RIGHTS.iter().filter(|r| me.can(r)).collect::<Vec<_>>(),
         "version": env!("CARGO_PKG_VERSION"),
         "timezone": tz,
         "now": now_ms(),

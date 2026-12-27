@@ -18,7 +18,13 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::{accounts, blocking, core, looks::Looks, site, strata::admin, user::User, videos, ApiResult, App};
+use crate::{
+    accounts, blocking, core,
+    looks::Looks,
+    site,
+    user::{self, User},
+    videos, ApiResult, App,
+};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -43,8 +49,15 @@ fn gone() -> (StatusCode, String) {
     (StatusCode::NOT_FOUND, "this video is no longer here".into())
 }
 
-fn creates(me: &User) -> ApiResult<()> {
-    me.creates().then_some(()).ok_or((StatusCode::FORBIDDEN, "you are not allowed to do this".into()))
+/// Refuse le geste sans ce droit.
+fn need(me: &User, right: &str) -> ApiResult<()> {
+    me.can(right).then_some(()).ok_or((StatusCode::FORBIDDEN, "you are not allowed to do this".into()))
+}
+
+/// Renommer et supprimer : la sienne, ou celle d'un autre (d'avant qu'on garde de qui elle est, aussi).
+fn may_change(s: &App, me: &User, id: &str) -> ApiResult<()> {
+    let v = s.videos.get(id).ok_or_else(gone)?;
+    need(me, if v.owner == me.id && me.can(user::OWN) { user::OWN } else { user::ALL })
 }
 
 // ---- le direct -----------------------------------------------------------------------------
@@ -113,7 +126,7 @@ struct Url {
 }
 
 async fn look(State(s): State<Arc<App>>, me: User, Json(b): Json<Url>) -> ApiResult<Json<Value>> {
-    creates(&me)?;
+    need(&me, user::CREATE)?;
     let id = blocking(move || {
         let url = site::check(&b.url, s.local_sites)?;
         Looks::start(&s, url)
@@ -124,12 +137,12 @@ async fn look(State(s): State<Arc<App>>, me: User, Json(b): Json<Url>) -> ApiRes
 }
 
 async fn see_look(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {
-    creates(&me)?;
+    need(&me, user::CREATE)?;
     s.looks.view(&id).map(Json).ok_or((StatusCode::NOT_FOUND, "this preview has expired".into()))
 }
 
 async fn end_look(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
-    creates(&me)?;
+    need(&me, user::CREATE)?;
     blocking(move || s.looks.close(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -140,7 +153,7 @@ async fn look_file(
     UrlPath((id, f)): UrlPath<(String, String)>,
     r: Request,
 ) -> ApiResult<Response> {
-    creates(&me)?;
+    need(&me, user::CREATE)?;
     let name = match f.as_str() {
         "thumb" => "thumb.jpg",
         "strip" => "strip.jpg",
@@ -163,9 +176,11 @@ async fn serve(p: PathBuf, r: Request) -> Response {
 // ---- les vidéos ----------------------------------------------------------------------------
 
 async fn add(State(s): State<Arc<App>>, me: User, Json(b): Json<videos::Ask>) -> ApiResult<Json<Value>> {
-    creates(&me)?;
-    let by = me.shown();
-    let v = blocking(move || videos::add(&s, b, by)).await?.map_err(bad)?;
+    need(&me, user::CREATE)?;
+    if !b.server.is_empty() {
+        need(&me, user::SEND)?;
+    }
+    let v = blocking(move || videos::add(&s, b, &me)).await?.map_err(bad)?;
     tracing::info!("{} asked for {} ({})", v.by, v.site, v.id);
     Ok(Json(json!({ "id": v.id })))
 }
@@ -181,7 +196,7 @@ async fn rename(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<Name>,
 ) -> ApiResult<StatusCode> {
-    creates(&me)?;
+    may_change(&s, &me, &id)?;
     let name = videos::clean_name(&b.name);
     if name.is_empty() {
         return Err(bad("give a name"));
@@ -190,12 +205,12 @@ async fn rename(
 }
 
 async fn remove(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
-    creates(&me)?;
+    may_change(&s, &me, &id)?;
     blocking(move || s.videos.remove(&id)).await?.then_some(StatusCode::NO_CONTENT).ok_or_else(gone)
 }
 
 async fn retry(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
-    creates(&me)?;
+    need(&me, user::CREATE)?;
     s.videos.retry(&id).then_some(StatusCode::NO_CONTENT).ok_or_else(gone)
 }
 
@@ -212,7 +227,7 @@ async fn send(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<To>,
 ) -> ApiResult<StatusCode> {
-    creates(&me)?;
+    need(&me, user::SEND)?;
     blocking(move || videos::ask_send(&s, &id, &b.server, &b.dir)).await?.map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -230,10 +245,13 @@ fn percent(s: &str) -> String {
 /// `thumb`, `play` (ce que le navigateur sait lire) ou `file` (à télécharger).
 async fn file(
     State(s): State<Arc<App>>,
-    _: User,
+    me: User,
     UrlPath((id, f)): UrlPath<(String, String)>,
     r: Request,
 ) -> ApiResult<Response> {
+    if f == "file" {
+        need(&me, user::DOWNLOAD)?;
+    }
     let v = s.videos.get(&id).ok_or_else(gone)?;
     let dir = s.videos.folder(&v.id);
     let p = match f.as_str() {
@@ -260,12 +278,12 @@ async fn file(
 // ---- les comptes ---------------------------------------------------------------------------
 
 async fn accounts_list(State(s): State<Arc<App>>, me: User) -> ApiResult<Json<Value>> {
-    admin(&me)?;
+    need(&me, user::ACCOUNTS)?;
     Ok(Json(json!(s.accounts.view())))
 }
 
 async fn accounts_add(State(s): State<Arc<App>>, me: User, Json(b): Json<accounts::Input>) -> ApiResult<Json<Value>> {
-    admin(&me)?;
+    need(&me, user::ACCOUNTS)?;
     s.accounts.put(None, b).map(Json).map_err(bad)
 }
 
@@ -275,12 +293,12 @@ async fn accounts_put(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<accounts::Input>,
 ) -> ApiResult<Json<Value>> {
-    admin(&me)?;
+    need(&me, user::ACCOUNTS)?;
     s.accounts.put(Some(&id), b).map(Json).map_err(bad)
 }
 
 async fn accounts_remove(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
-    admin(&me)?;
+    need(&me, user::ACCOUNTS)?;
     s.accounts.remove(&id).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
 }

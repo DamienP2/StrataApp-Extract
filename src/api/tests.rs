@@ -69,7 +69,7 @@ impl Bench {
         let r = axum::http::Request::builder()
             .method(m)
             .uri(path)
-            .header("x-strata-user-id", "u")
+            .header("x-strata-user-id", if rights.starts_with("autre,") { "u2" } else { "u" })
             .header("x-strata-user-name", "Ann")
             .header("x-strata-rights", rights)
             .header("x-strata-admin", if rights == "admin" { "1" } else { "0" })
@@ -83,7 +83,7 @@ impl Bench {
     }
 
     async fn json(&self, m: Method, path: &str, body: Value) -> Value {
-        let (s, b, _) = self.call(m, path, "extract.create", body).await;
+        let (s, b, _) = self.call(m, path, EVERY, body).await;
         assert!(s.is_success(), "{path}: {s} {}", String::from_utf8_lossy(&b));
         serde_json::from_slice(&b).unwrap_or(Value::Null)
     }
@@ -99,7 +99,9 @@ impl Bench {
     }
 }
 
-const CREATE: &str = "extract.create";
+const CREATE: &str = user::CREATE;
+/// Tout, sauf les comptes.
+const EVERY: &str = "extract.create,extract.download,extract.own,extract.all,extract.send";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn from_a_link_to_the_server() {
@@ -132,7 +134,9 @@ async fn from_a_link_to_the_server() {
     let job = b.sent.lock().unwrap()[0].clone();
     assert_eq!((job["dir"].as_str(), job["name"].as_str()), (Some("Web/2026-12-26"), Some("Le plongeon.mp4")));
 
-    let (s, f, h) = b.call(Method::GET, &format!("/api/videos/{v}/file"), "", Value::Null).await;
+    let (s, _, _) = b.call(Method::GET, &format!("/api/videos/{v}/file"), CREATE, Value::Null).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, f, h) = b.call(Method::GET, &format!("/api/videos/{v}/file"), user::DOWNLOAD, Value::Null).await;
     assert!(s.is_success() && f.len() as u64 == d.size);
     assert_eq!(h.headers()["content-disposition"], "attachment; filename*=UTF-8''Le%20plongeon.mp4");
     let (s, _, _) = b.call(Method::GET, &format!("/api/videos/{v}/thumb"), "", Value::Null).await;
@@ -144,10 +148,26 @@ async fn from_a_link_to_the_server() {
     ] {
         let mut a = ask.clone();
         a.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
-        assert_eq!(b.call(Method::POST, "/api/videos", CREATE, a).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(b.call(Method::POST, "/api/videos", EVERY, a).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
-    let (s, _, _) = b.call(Method::DELETE, &format!("/api/videos/{v}"), "", Value::Null).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Envoyer, dès l'extraction ou après, a son droit.
+    assert_eq!(b.call(Method::POST, "/api/videos", CREATE, ask).await.0, StatusCode::FORBIDDEN);
+    let one = format!("/api/videos/{v}");
+    let to = json!({ "server": "nas" });
+    assert_eq!(b.call(Method::POST, &format!("{one}/send"), CREATE, to).await.0, StatusCode::FORBIDDEN);
+    // La sienne avec `own`, celle d'un autre avec `all` seulement.
+    let named = json!({ "name": "Plongeon" });
+    for (rights, said) in [
+        (CREATE, StatusCode::FORBIDDEN),
+        ("autre,extract.own", StatusCode::FORBIDDEN),
+        (user::OWN, StatusCode::NO_CONTENT),
+        ("autre,extract.all", StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(b.call(Method::PATCH, &one, rights, named.clone()).await.0, said, "{rights}");
+    }
+    for rights in [CREATE, "autre,extract.own"] {
+        assert_eq!(b.call(Method::DELETE, &one, rights, Value::Null).await.0, StatusCode::FORBIDDEN);
+    }
     b.json(Method::DELETE, &format!("/api/videos/{v}"), Value::Null).await;
     assert!(!b.app.videos.folder(&v).exists() && b.app.videos.list().is_empty());
     let _ = std::fs::remove_dir_all(&b.dir);
@@ -162,8 +182,8 @@ async fn an_account_then_again() {
     assert_eq!(b.app.videos.get(&v).unwrap().error, crate::ytdlp::LOGIN);
     let jar =
         json!({ "site": "exemple.fr", "name": "Rédaction", "cookies": ".exemple.fr\tTRUE\t/\tTRUE\t0\tsid\tsecret" });
-    assert_eq!(b.call(Method::POST, "/api/accounts", CREATE, jar.clone()).await.0, StatusCode::FORBIDDEN);
-    let (s, r, _) = b.call(Method::POST, "/api/accounts", "admin", jar).await;
+    assert_eq!(b.call(Method::POST, "/api/accounts", EVERY, jar.clone()).await.0, StatusCode::FORBIDDEN);
+    let (s, r, _) = b.call(Method::POST, "/api/accounts", user::ACCOUNTS, jar).await;
     assert!(s.is_success() && !String::from_utf8_lossy(&r).contains("secret"));
     b.json(Method::POST, &format!("/api/videos/{v}/retry"), Value::Null).await;
     b.until("ready", || b.app.videos.get(&v).unwrap().state == videos::State::Ready).await;

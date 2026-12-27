@@ -45,8 +45,9 @@ function useLook(url: string): { look: Look | null; error: string } {
   return { look, error: error || look?.error || '' };
 }
 
-export function Extract({ url, onClose }: { url: string; onClose: (made?: string) => void }) {
-  const { profiles, servers } = useLive();
+export function Extract({ url, sends, onClose }: { url: string; sends: boolean; onClose: (made?: string) => void }) {
+  const { profiles, servers: all } = useLive();
+  const servers = sends ? all : [];
   const { look, error } = useLook(url);
   const [k, setK] = useState(() => {
     const l = last(profiles, servers);

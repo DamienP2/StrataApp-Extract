@@ -38,6 +38,16 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Les droits d'Extract (`[[rights]]` de la fiche), donnés groupe par groupe dans le Core.
+pub const CREATE: &str = "extract.create";
+pub const DOWNLOAD: &str = "extract.download";
+/// Renommer et supprimer : les siennes, celles des autres.
+pub const OWN: &str = "extract.own";
+pub const ALL: &str = "extract.all";
+pub const SEND: &str = "extract.send";
+pub const ACCOUNTS: &str = "extract.accounts";
+pub const RIGHTS: [&str; 6] = [CREATE, DOWNLOAD, OWN, ALL, SEND, ACCOUNTS];
+
 impl User {
     pub fn from_headers(h: &HeaderMap) -> Option<User> {
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
@@ -52,9 +62,9 @@ impl User {
         })
     }
 
-    /// Peut-il extraire, envoyer, renommer, supprimer ?
-    pub fn creates(&self) -> bool {
-        self.admin || self.rights.iter().any(|r| r == "extract.create")
+    /// A-t-il ce droit ? Un administrateur les a tous.
+    pub fn can(&self, right: &str) -> bool {
+        self.admin || self.rights.iter().any(|r| r == right)
     }
 
     /// Le nom montré à côté d'une vidéo.
@@ -103,9 +113,21 @@ mod tests {
         h.insert("x-strata-user-id", "u1".parse().unwrap());
         h.insert("x-strata-user-name", "Ann%20L%C3%A9vy".parse().unwrap());
         let u = User::from_headers(&h).unwrap();
-        assert_eq!((u.shown().as_str(), u.creates()), ("Ann Lévy", false));
+        assert_eq!((u.shown().as_str(), u.can(CREATE)), ("Ann Lévy", false));
         h.insert("x-strata-rights", "extract.access,extract.create".parse().unwrap());
-        assert!(User::from_headers(&h).unwrap().creates());
+        let u = User::from_headers(&h).unwrap();
+        assert!(u.can(CREATE) && !u.can(SEND));
         assert_eq!(decode("100%é%"), "100%é%");
+    }
+    /// Les droits vérifiés ici sont ceux de la fiche, ni plus ni moins.
+    #[test]
+    fn the_rights_of_the_manifest() {
+        let ids: Vec<&str> = include_str!("../strata-app.toml")
+            .split("[[rights]]")
+            .skip(1)
+            .filter_map(|b| b.split("id = \"").nth(1)?.split('"').next())
+            .filter(|id| *id != "extract.access")
+            .collect();
+        assert_eq!(ids, RIGHTS);
     }
 }

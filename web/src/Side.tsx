@@ -6,7 +6,7 @@ import { api, call, report, said } from './api';
 import { WORD } from './App';
 import { useLive } from './live';
 import { Site } from './Site';
-import type { Sent, Video } from './types';
+import type { Me, Right, Sent, Video } from './types';
 import { clock, last, size, today, when } from './util';
 
 function Monitor({ v }: { v: Video }) {
@@ -80,8 +80,10 @@ function Servers({ v, may }: { v: Video; may: boolean }) {
   );
 }
 
-export function Side({ v, may }: { v?: Video; may: boolean }) {
+export function Side({ v, me }: { v?: Video; me: Me }) {
   if (!v) return <aside className="side" />;
+  const can = (r: Right) => me.rights.includes(r);
+  const may = can('extract.all') || (can('extract.own') && v.owner === me.user.id);
   const ready = v.state === 'ready';
   async function rename() {
     const name = await promptDialog({ title: 'Renommer', label: 'Nom', value: v!.name, confirm: 'Renommer' });
@@ -106,11 +108,11 @@ export function Side({ v, may }: { v?: Video; may: boolean }) {
             <dt>Par</dt><dd>{v.by} · {when(v.at)}</dd>
           </dl>
         </section>
-        <Servers v={v} may={may} />
+        <Servers v={v} may={can('extract.send')} />
       </div>
       <footer>
-        {ready && <a className="btn" href={`/api/videos/${v.id}/file`} download><Download size={15} />Télécharger</a>}
-        {v.state === 'error' && may && <button type="button" className="btn" onClick={() => void call('POST', `/api/videos/${v.id}/retry`)}><RotateCw size={15} />Réessayer</button>}
+        {ready && can('extract.download') && <a className="btn" href={`/api/videos/${v.id}/file`} download><Download size={15} />Télécharger</a>}
+        {v.state === 'error' && can('extract.create') && <button type="button" className="btn" onClick={() => void call('POST', `/api/videos/${v.id}/retry`)}><RotateCw size={15} />Réessayer</button>}
         {may && <button type="button" className="btn red" onClick={() => void remove()}><Trash2 size={15} />Supprimer</button>}
       </footer>
     </aside>

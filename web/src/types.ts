@@ -37,6 +37,8 @@ export interface Video {
   start: number;
   end: number | null;
   by: string;
+  /** L'identifiant de qui l'a demandée. */
+  owner: string;
   at: number;
   size: number;
   info: { video: string; width: number; height: number; fps: string; duration: number };
@@ -58,9 +60,12 @@ export interface Server {
   name: string;
 }
 
+export type Right = 'extract.create' | 'extract.download' | 'extract.own' | 'extract.all' | 'extract.send' | 'extract.accounts';
+
 export interface Me {
-  user: { name: string; display: string; admin: boolean; theme: string };
-  create: boolean;
+  user: { id: string; name: string; display: string; admin: boolean; theme: string };
+  /** Ses droits (`src/user.rs`). */
+  rights: Right[];
   timezone: string | null;
   now: number;
   cockpit: string | null;

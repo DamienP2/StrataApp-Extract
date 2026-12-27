@@ -20,7 +20,9 @@ prennent.
 ## Réglages (dans le Core)
 
 - **Fichiers** : la place des vidéos et les serveurs où Extract envoie.
-- **Droits** : *Accès*, et *Extraire, envoyer et supprimer*.
+- **Droits** : un par geste (`src/user.rs`) : extraire (et réessayer), télécharger, renommer et
+  supprimer les siennes, celles des autres, envoyer vers un serveur (dès l'extraction aussi), gérer les
+  comptes des sites. Une vidéo d'avant la 0.1.1 compte comme celle d'un autre.
 - **Comptes** : pour les sites qui demandent une connexion, un fichier `cookies.txt` (exporté d'un
   navigateur connecté) ou un identifiant. Gardés sur le serveur (`accounts.json`, lisible du seul
   service), jamais rendus à la page. YouTube demande souvent un compte à un serveur.

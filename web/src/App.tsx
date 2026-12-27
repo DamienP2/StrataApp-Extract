@@ -7,7 +7,7 @@ import { Extract } from './Extract';
 import { connect, useLive } from './live';
 import { Side } from './Side';
 import { Site } from './Site';
-import type { Me, Video } from './types';
+import type { Me, Right, Video } from './types';
 import { clock, hms, last, links, setZone, size, today, when } from './util';
 
 /** L'heure du serveur, dans son fuseau. */
@@ -87,6 +87,8 @@ export function App() {
   const picked = videos.find((v) => v.id === on) ?? shown[0];
 
   if (!me) return null;
+  const can = (r: Right) => me.rights.includes(r);
+  const sends = can('extract.send') ? servers : [];
 
   /** Un lien ouvre la fenêtre ; plusieurs partent avec les derniers réglages. */
   async function go(text: string) {
@@ -95,7 +97,7 @@ export function App() {
     if (!one) return field.current?.focus();
     if (l.length < 2) return setOpen(one);
     setLink('');
-    const k = last(profiles, servers);
+    const k = last(profiles, sends);
     let n = 0;
     for (const url of l) {
       await api('POST', '/api/videos', { url, profile: k.profile, framing: k.framing, server: k.server, dir: k.dir || today() }).then(() => n++, report);
@@ -119,15 +121,23 @@ export function App() {
         <nav className="rail">
           <button type="button" className="on" title="Extraire" aria-label="Extraire"><ArrowDownToLine size={19} /></button>
           <span className="sp" />
-          {me.user.admin && me.cockpit && (
+          {me.user.admin && me.cockpit ? (
             <button type="button" title="Réglages (dans Strata Core)" aria-label="Réglages (dans Strata Core)" onClick={() => (location.href = new URL('reglages/applis/extract', new URL(me.cockpit!, location.href)).toString())}>
               <Settings size={18} />
               <ArrowUpRight size={10} className="outw" />
             </button>
+          ) : (
+            // Qui n'est pas administrateur n'entre pas dans les réglages du Core : la page des comptes, à part.
+            can('extract.accounts') && (
+              <button type="button" title="Comptes" aria-label="Comptes" onClick={() => window.open('/comptes', '_blank')}>
+                <Settings size={18} />
+                <ArrowUpRight size={10} className="outw" />
+              </button>
+            )
           )}
         </nav>
         <main>
-          {me.create && (
+          {can('extract.create') && (
             <form className="paste" onSubmit={(e) => (e.preventDefault(), void go(link))}>
               <label>
                 <Link2 size={18} />
@@ -162,11 +172,12 @@ export function App() {
           </div>
           <div className="grid">{loaded && shown.map((v) => <Card key={v.id} v={v} on={v.id === picked?.id} pick={() => setOn(v.id)} />)}</div>
         </main>
-        <Side key={picked?.id ?? ''} v={picked} may={me.create} />
+        <Side key={picked?.id ?? ''} v={picked} me={me} />
       </div>
       {open && (
         <Extract
           url={open}
+          sends={can('extract.send')}
           onClose={(id) => {
             setOpen(null);
             if (id) {
