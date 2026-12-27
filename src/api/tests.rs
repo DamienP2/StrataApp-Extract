@@ -101,7 +101,7 @@ impl Bench {
 
 const CREATE: &str = user::CREATE;
 /// Tout, sauf les comptes.
-const EVERY: &str = "extract.create,extract.download,extract.own,extract.all,extract.send";
+const EVERY: &str = "extract.create,extract.download,extract.own,extract.share,extract.others,extract.send";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn from_a_link_to_the_server() {
@@ -155,13 +155,31 @@ async fn from_a_link_to_the_server() {
     let one = format!("/api/videos/{v}");
     let to = json!({ "server": "nas" });
     assert_eq!(b.call(Method::POST, &format!("{one}/send"), CREATE, to).await.0, StatusCode::FORBIDDEN);
-    // La sienne avec `own`, celle d'un autre avec `all` seulement.
+    // Personnelle : un autre ne la voit pas ; partagée, il la lit sans pouvoir y toucher.
+    for (path, m) in [("play", Method::GET), ("thumb", Method::GET), ("file", Method::GET), ("send", Method::POST)] {
+        let rights = "autre,extract.download,extract.send";
+        let r = b.call(m, &format!("{one}/{path}"), rights, json!({ "server": "nas" })).await;
+        assert_eq!(r.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    let to_all = json!({ "all": true, "groups": ["jt"] });
+    for (rights, said) in [
+        (user::OWN, StatusCode::FORBIDDEN),
+        ("autre,extract.share", StatusCode::NOT_FOUND),
+        (user::SHARE, StatusCode::NO_CONTENT),
+        ("autre,extract.share", StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(b.call(Method::PUT, &format!("{one}/share"), rights, to_all.clone()).await.0, said, "{rights}");
+    }
+    assert!(b.app.videos.get(&v).unwrap().share.groups.is_empty());
+    assert!(b.call(Method::GET, &format!("{one}/play"), "autre,", Value::Null).await.0.is_success());
+    assert_eq!(b.call(Method::GET, &format!("{one}/file"), "autre,", Value::Null).await.0, StatusCode::FORBIDDEN);
+    // La sienne avec `own`, celle d'un autre avec `others` seulement.
     let named = json!({ "name": "Plongeon" });
     for (rights, said) in [
         (CREATE, StatusCode::FORBIDDEN),
         ("autre,extract.own", StatusCode::FORBIDDEN),
         (user::OWN, StatusCode::NO_CONTENT),
-        ("autre,extract.all", StatusCode::NO_CONTENT),
+        ("autre,extract.others", StatusCode::NO_CONTENT),
     ] {
         assert_eq!(b.call(Method::PATCH, &one, rights, named.clone()).await.0, said, "{rights}");
     }

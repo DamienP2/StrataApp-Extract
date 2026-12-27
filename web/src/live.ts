@@ -1,7 +1,7 @@
 // Le temps réel (WebSocket `/api/live`) : la liste, les profils et les serveurs à chaque
 // changement, l'avancement tant que ça bouge. Reconnecté tout seul.
 import { create } from 'zustand';
-import type { Profile, Server, Video } from './types';
+import type { Group, Profile, Server, Video } from './types';
 
 interface Live {
   connected: boolean;
@@ -9,12 +9,13 @@ interface Live {
   videos: Video[];
   profiles: Profile[];
   servers: Server[];
+  groups: Group[];
   full: boolean;
   /** Par vidéo : la part faite (0 à 1), le débit (octets par seconde). */
   run: Record<string, [number, number]>;
 }
 
-export const useLive = create<Live>(() => ({ connected: false, loaded: false, videos: [], profiles: [], servers: [], full: false, run: {} }));
+export const useLive = create<Live>(() => ({ connected: false, loaded: false, videos: [], profiles: [], servers: [], groups: [], full: false, run: {} }));
 
 let started = false;
 
@@ -27,7 +28,7 @@ export function connect() {
     ws.onmessage = (e) => {
       const m = JSON.parse(e.data as string);
       if (m.t === 'run') useLive.setState({ run: m.p });
-      else if (m.t === 'all') useLive.setState({ videos: m.videos, full: m.full, loaded: true, ...(m.core ? { profiles: m.profiles, servers: m.servers } : {}) });
+      else if (m.t === 'all') useLive.setState({ videos: m.videos, full: m.full, loaded: true, ...(m.core ? { profiles: m.profiles, servers: m.servers, groups: m.groups } : {}) });
     };
     ws.onclose = () => {
       useLive.setState({ connected: false });

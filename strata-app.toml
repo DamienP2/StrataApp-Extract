@@ -52,11 +52,18 @@ default = true
 was = ["extract.create"]
 
 [[rights]]
-id = "extract.all"
+id = "extract.share"
 group = "Vidéos"
-name = "Renommer et supprimer celles des autres"
+name = "Partager les siennes"
 default = true
-was = ["extract.create"]
+was = ["extract.own", "extract.create"]
+
+# Les extraits sont personnels : personne ne l'a d'avance, sauf les administrateurs.
+[[rights]]
+id = "extract.others"
+group = "Vidéos"
+name = "Voir et gérer celles des autres"
+default = false
 
 [[rights]]
 id = "extract.send"

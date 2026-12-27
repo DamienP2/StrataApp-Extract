@@ -20,6 +20,7 @@ pub struct Core {
     base: String,
     agent: ureq::Agent,
     runtime: Mutex<Option<(Instant, Arc<Value>)>>,
+    groups: Mutex<Option<(Instant, Vec<Value>)>>,
 }
 
 impl Core {
@@ -32,6 +33,7 @@ impl Core {
                 .build()
                 .into(),
             runtime: Mutex::new(None),
+            groups: Mutex::new(None),
         }
     }
 
@@ -74,6 +76,22 @@ impl Core {
         let v = Arc::new(self.get(&format!("/api/apps/{}/runtime", app_id()))?);
         *self.runtime.lock().unwrap() = Some((Instant::now(), v.clone()));
         Ok(v)
+    }
+
+    /// Les groupes du Core, `{id, name}` (gardés 10 s ; les derniers connus s'il ne répond pas).
+    pub fn groups(&self) -> Vec<Value> {
+        let old = self.groups.lock().unwrap().clone();
+        if let Some((_, v)) = old.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(10)) {
+            return v.clone();
+        }
+        match self.get("/api/people/shared") {
+            Ok(v) => {
+                let v = v["groups"].as_array().cloned().unwrap_or_default();
+                *self.groups.lock().unwrap() = Some((Instant::now(), v.clone()));
+                v
+            }
+            Err(_) => old.map(|(_, v)| v).unwrap_or_default(),
+        }
     }
 
     /// Oublie ce qui est gardé (le Core a changé les réglages d'Extract).

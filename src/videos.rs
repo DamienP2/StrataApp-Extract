@@ -1,5 +1,5 @@
-//! Les vidéos : leur liste (`videos.json`), les deux files (deux extractions à la fois, puis une
-//! conversion à la fois), les envois vers les serveurs. Une vidéo a son dossier dans l'espace `videos` : le
+//! Les vidéos : leur liste (`videos.json`), à qui elles sont et avec qui elles sont partagées, les
+//! deux files (deux extractions et deux conversions à la fois), les envois vers les serveurs. Une vidéo a son dossier dans l'espace `videos` : le
 //! fichier au format du profil, son image, et une petite version quand le navigateur ne lit pas le
 //! format.
 use serde::{Deserialize, Serialize};
@@ -18,11 +18,14 @@ use crate::{
     encode::{self, Cut, Framing, Info},
     now_ms, proc,
     proc::Stop,
-    ytdlp::Meta,
+    user::{self, User},
+    ytdlp::{Meta, PAGE},
     App,
 };
 
 const WORKERS: usize = 2;
+/// Deux conversions à la fois : une courte n'attend pas la fin d'une longue.
+const CONVERTERS: usize = 2;
 /// Autant de vidéos prises et pas encore converties : les extractions attendent (le disque).
 const AHEAD: usize = 8;
 const WORK: &str = "work";
@@ -55,6 +58,29 @@ pub struct Sent {
     pub error: String,
 }
 
+/// Avec qui une vidéo est partagée : tous, ou des groupes du Core ; sinon personne.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Share {
+    pub all: bool,
+    pub groups: Vec<String>,
+}
+
+/// Une vidéo d'avant le partage : tous la voyaient, tous la gardent.
+fn before() -> Share {
+    Share { all: true, groups: Vec::new() }
+}
+
+/// Ce qu'une personne peut faire d'une vidéo.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct May {
+    /// Renommer, supprimer.
+    pub change: bool,
+    pub share: bool,
+    pub send: bool,
+    pub download: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Video {
@@ -78,6 +104,8 @@ pub struct Video {
     pub by: String,
     /// L'identifiant de qui l'a demandée (vide : d'avant qu'on le garde).
     pub owner: String,
+    #[serde(default = "before")]
+    pub share: Share,
     pub at: i64,
     /// Le nom du fichier dans son dossier, sa taille, ce qu'il contient.
     pub file: String,
@@ -86,6 +114,45 @@ pub struct Video {
     /// Une petite version à lire (`preview.mp4`) ; sinon le fichier lui-même.
     pub small: bool,
     pub picture: bool,
+}
+
+impl Video {
+    pub fn mine(&self, me: &User) -> bool {
+        !self.owner.is_empty() && self.owner == me.id
+    }
+
+    /// Partagée avec cette personne (la sienne ne l'est pas).
+    fn shared_with(&self, me: &User) -> bool {
+        !self.mine(me) && (self.share.all || self.share.groups.iter().any(|g| me.groups.contains(g)))
+    }
+
+    /// La voit-elle ?
+    pub fn seen(&self, me: &User) -> bool {
+        self.mine(me) || self.shared_with(me) || me.can(user::OTHERS)
+    }
+
+    pub fn may(&self, me: &User) -> May {
+        let (mine, others) = (self.mine(me), me.can(user::OTHERS));
+        May {
+            change: others || (mine && me.can(user::OWN)),
+            share: others || (mine && me.can(user::SHARE)),
+            send: self.seen(me) && me.can(user::SEND),
+            download: self.seen(me) && me.can(user::DOWNLOAD),
+        }
+    }
+
+    /// Ce que cette personne en voit.
+    fn view(&self, me: &User) -> Value {
+        let mut v = json!(self);
+        let may = self.may(me);
+        v["mine"] = json!(self.mine(me));
+        v["sharedWithMe"] = json!(self.shared_with(me));
+        v["may"] = json!(may);
+        if !may.share && !self.mine(me) {
+            v["share"] = json!(Share::default());
+        }
+        v
+    }
 }
 
 /// Où en est une vidéo : la part faite (0 à 1), le débit (octets par seconde).
@@ -193,16 +260,27 @@ impl Videos {
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> Vec<Video> {
         self.list.lock().unwrap().clone()
+    }
+
+    /// Celles que cette personne voit.
+    pub fn seen(&self, me: &User) -> Vec<Value> {
+        self.list.lock().unwrap().iter().filter(|v| v.seen(me)).map(|v| v.view(me)).collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Video> {
         self.list.lock().unwrap().iter().find(|v| v.id == id).cloned()
     }
 
-    pub fn progress(&self) -> Value {
-        let p = self.progress.lock().unwrap();
+    /// L'avancement de celles que cette personne voit.
+    pub fn progress(&self, me: &User) -> Value {
+        let mut p = self.progress.lock().unwrap().clone();
+        if !p.is_empty() {
+            let l = self.list.lock().unwrap();
+            p.retain(|id, _| l.iter().any(|v| v.id == *id && v.seen(me)));
+        }
         // Au millième : rien n'est envoyé aux pages quand rien ne bouge.
         let l = p.iter().map(|(id, (p, s))| (id.clone(), json!([(p * 1000.0).round() / 1000.0, s.round()])));
         Value::Object(l.collect())
@@ -303,7 +381,7 @@ impl Videos {
 }
 
 /// Demande une vidéo.
-pub fn add(app: &App, a: Ask, me: &crate::user::User) -> Result<Video, String> {
+pub fn add(app: &App, a: Ask, me: &User) -> Result<Video, String> {
     let url = crate::site::check(&a.url, app.local_sites)?;
     let p = app.core.profile(&a.profile)?;
     if a.start < 0.0 || !a.start.is_finite() || a.end.is_some_and(|e| !e.is_finite() || e - a.start < 0.04) {
@@ -350,7 +428,9 @@ pub fn add(app: &App, a: Ask, me: &crate::user::User) -> Result<Video, String> {
         }
         v.meta = m;
         let dir = app.videos.folder(&v.id);
-        v.picture = std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(thumb, dir.join("thumb.jpg")).is_ok();
+        v.picture = std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(&thumb, dir.join("thumb.jpg")).is_ok();
+        // La page déjà lue n'est pas relue.
+        let _ = std::fs::copy(thumb.with_file_name(PAGE), dir.join(PAGE));
     }
     app.videos.change(|l| l.insert(0, v.clone()));
     if !a.look.is_empty() {
@@ -377,6 +457,7 @@ struct Job {
 /// Les fils des deux files.
 pub fn start(app: &Arc<App>) {
     let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
     for _ in 0..WORKERS {
         let (app, tx) = (app.clone(), tx.clone());
         std::thread::spawn(move || {
@@ -399,13 +480,15 @@ pub fn start(app: &Arc<App>) {
             }
         });
     }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        for j in rx {
+    for _ in 0..CONVERTERS {
+        let (app, rx) = (app.clone(), rx.clone());
+        std::thread::spawn(move || loop {
+            let next = rx.lock().unwrap().recv();
+            let Ok(j) = next else { return };
             let r = convert(&app, &j);
             end(&app, &j.v.id, r);
-        }
-    });
+        });
+    }
 }
 
 /// La fin d'une vidéo : prête (elle part vers son serveur), en échec, ou effacée entre-temps.
@@ -454,17 +537,21 @@ fn download(app: &App, mut v: Video, stop: &AtomicBool) -> Result<(Video, PathBu
     let on = |part: f64, speed: f64| {
         s.progress.lock().unwrap().insert(id.clone(), (part, speed));
     };
-    let again = std::fs::read_dir(&work).is_ok_and(|mut l| l.next().is_some());
-    let take = || app.ytdlp().download(&v.url, &work, encode::lines(&p), stop, on);
+    let page = dir.join(PAGE);
+    let again = page.is_file() || std::fs::read_dir(&work).is_ok_and(|mut l| l.next().is_some());
+    let take = || app.ytdlp().download(&v.url, &page, &work, encode::lines(&p), encode::codec(&p), stop, on);
     let src = match take() {
-        // Les morceaux d'une prise coupée net ne se recollent pas toujours : reprise de zéro.
+        // Les morceaux d'une prise coupée net ne se recollent pas toujours, une page lue il y a
+        // longtemps n'est plus bonne : reprise de zéro.
         Err(e) if again && !stop.load(Ordering::SeqCst) && !proc::closing() => {
             tracing::info!("{id}: {e}, taken again from the start");
+            let _ = std::fs::remove_file(&page);
             std::fs::remove_dir_all(&work).and_then(|_| std::fs::create_dir_all(&work)).map_err(|e| e.to_string())?;
             take()?
         }
         r => r?,
     };
+    let _ = std::fs::remove_file(&page);
     Ok((v, src))
 }
 
@@ -598,6 +685,37 @@ mod tests {
         for d in ["../x", "a/../b", "a\\..\\b", "a\nb/c"] {
             assert!(clean_dir(d).is_err(), "{d}");
         }
+    }
+
+    #[test]
+    fn who_sees_it() {
+        let me = |id: &str, rights: &[&str], groups: &[&str]| User {
+            id: id.into(),
+            rights: rights.iter().map(|r| r.to_string()).collect(),
+            groups: groups.iter().map(|r| r.to_string()).collect(),
+            ..User::default()
+        };
+        let (ann, bob) =
+            (me("a", &[user::OWN, user::SHARE, user::SEND], &[]), me("b", &[user::OWN, user::DOWNLOAD], &["jt"]));
+        let chief = me("c", &[user::OTHERS], &[]);
+        let mut v = Video { owner: "a".into(), ..Video::default() };
+        // Privée : à elle, et à qui gère celles des autres.
+        assert!(v.seen(&ann) && !v.seen(&bob) && v.seen(&chief));
+        assert_eq!(v.may(&ann), May { change: true, share: true, send: true, download: false });
+        assert_eq!(v.may(&bob), May { change: false, share: false, send: false, download: false });
+        assert!(v.may(&chief).change && v.may(&chief).share);
+        v.share.groups = vec!["jt".into()];
+        assert!(v.seen(&bob) && !v.seen(&me("d", &[], &["sport"])));
+        assert_eq!(v.may(&bob), May { change: false, share: false, send: false, download: true });
+        let said = v.view(&bob);
+        assert_eq!(
+            (&said["mine"], &said["sharedWithMe"], &said["share"]["groups"]),
+            (&json!(false), &json!(true), &json!([]))
+        );
+        assert_eq!(v.view(&ann)["share"]["groups"], json!(["jt"]));
+        // D'avant le partage : tous la gardent ; sans propriétaire, elle n'est à personne.
+        let old: Video = serde_json::from_value(json!({ "id": "x" })).unwrap();
+        assert!(old.share.all && old.seen(&bob) && !old.mine(&User::default()));
     }
 
     #[test]

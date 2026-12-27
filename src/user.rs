@@ -20,6 +20,9 @@ pub struct User {
     pub theme: String,
     #[serde(skip)]
     pub rights: Vec<String>,
+    /// Les identifiants de ses groupes.
+    #[serde(skip)]
+    pub groups: Vec<String>,
 }
 
 /// Un en-tête encodé en pourcentage.
@@ -41,16 +44,20 @@ fn decode(s: &str) -> String {
 /// Les droits d'Extract (`[[rights]]` de la fiche), donnés groupe par groupe dans le Core.
 pub const CREATE: &str = "extract.create";
 pub const DOWNLOAD: &str = "extract.download";
-/// Renommer et supprimer : les siennes, celles des autres.
+/// Renommer et supprimer les siennes.
 pub const OWN: &str = "extract.own";
-pub const ALL: &str = "extract.all";
+/// Partager les siennes.
+pub const SHARE: &str = "extract.share";
+/// Voir celles des autres, les renommer, les partager, les supprimer.
+pub const OTHERS: &str = "extract.others";
 pub const SEND: &str = "extract.send";
 pub const ACCOUNTS: &str = "extract.accounts";
-pub const RIGHTS: [&str; 6] = [CREATE, DOWNLOAD, OWN, ALL, SEND, ACCOUNTS];
+pub const RIGHTS: [&str; 7] = [CREATE, DOWNLOAD, OWN, SHARE, OTHERS, SEND, ACCOUNTS];
 
 impl User {
     pub fn from_headers(h: &HeaderMap) -> Option<User> {
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let list = |k: &str| get(k).split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
         let id = get("x-strata-user-id");
         (!id.is_empty()).then(|| User {
             id: id.to_string(),
@@ -58,7 +65,8 @@ impl User {
             display: decode(get("x-strata-user-name")),
             admin: get("x-strata-admin") == "1",
             theme: get("x-strata-theme").to_string(),
-            rights: get("x-strata-rights").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            rights: list("x-strata-rights"),
+            groups: list("x-strata-groups"),
         })
     }
 

@@ -1,12 +1,12 @@
-// La fenêtre « Extraire » : la page lue, IN et OUT, le profil du Core, le cadrage, le serveur.
+// La fenêtre « Nouvel extrait » : le lien, ce que dit la page, IN et OUT, le profil du Core, le cadrage, le serveur.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowDownToLine, LoaderCircle, Pause, Play, TriangleAlert, X } from 'lucide-react';
+import { ArrowDownToLine, Link2, LoaderCircle, Pause, Play, TriangleAlert, X } from 'lucide-react';
 import { Dropdown } from '@strata/ui';
 import { api, report, said } from './api';
 import { useLive } from './live';
 import { Site } from './Site';
 import type { Framing, Look } from './types';
-import { clock, keep, last, shape, today } from './util';
+import { clock, keep, last, links, shape, size, today } from './util';
 
 const FRAMES: [Framing, string][] = [['bars', 'Bandes'], ['blur', 'Fond flou'], ['crop', 'Recadrer']];
 
@@ -15,6 +15,9 @@ function useLook(url: string): { look: Look | null; error: string } {
   const [look, setLook] = useState<Look | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
+    setLook(null);
+    setError('');
+    if (!url) return;
     let on = true;
     let id = '';
     let timer = 0;
@@ -45,10 +48,14 @@ function useLook(url: string): { look: Look | null; error: string } {
   return { look, error: error || look?.error || '' };
 }
 
-export function Extract({ url, sends, onClose }: { url: string; sends: boolean; onClose: (made?: string) => void }) {
+export function Extract({ text, sends, onClose }: { text: string; sends: boolean; onClose: (made?: string) => void }) {
   const { profiles, servers: all } = useLive();
   const servers = sends ? all : [];
-  const { look, error } = useLook(url);
+  const [link, setLink] = useState(text.trim());
+  const urls = links(link);
+  const many = urls.length > 1;
+  const { look, error } = useLook(many ? '' : (urls[0] ?? ''));
+  const url = urls[0] ?? '';
   const [k, setK] = useState(() => {
     const l = last(profiles, servers);
     return { ...l, dir: l.dir || today() };
@@ -62,6 +69,14 @@ export function Extract({ url, sends, onClose }: { url: string; sends: boolean; 
   const el = useRef<HTMLVideoElement>(null);
   const bar = useRef<HTMLDivElement>(null);
   const drag = useRef<'a' | 'b' | 'h' | null>(null);
+
+  // Un autre lien : son nom et ses points à lui.
+  useEffect(() => {
+    setName(null);
+    setA(0);
+    setB(null);
+    setAt(0);
+  }, [url]);
 
   const m = look?.meta;
   const d = m?.duration ?? 0;
@@ -118,11 +133,16 @@ export function Extract({ url, sends, onClose }: { url: string; sends: boolean; 
   }
 
   async function go() {
-    if (!m || error || sending) return;
+    if ((!many && (!m || error)) || !url || sending) return;
     setSending(true);
     keep(k);
+    if (many) {
+      let first = '';
+      for (const u of urls) await api<{ id: string }>('POST', '/api/videos', { url: u, profile: k.profile, framing: k.framing, server: k.server, dir: k.dir }).then((r) => (first ||= r.id), report);
+      return onClose(first || undefined);
+    }
     try {
-      const r = await api<{ id: string }>('POST', '/api/videos', { url, look: look!.id, name: name ?? m.title, profile: k.profile, framing: k.framing, start: a, end: b, server: k.server, dir: k.dir });
+      const r = await api<{ id: string }>('POST', '/api/videos', { url, look: look!.id, name: name ?? m!.title, profile: k.profile, framing: k.framing, start: a, end: b, server: k.server, dir: k.dir });
       onClose(r.id);
     } catch (e) {
       report(e);
@@ -130,11 +150,41 @@ export function Extract({ url, sends, onClose }: { url: string; sends: boolean; 
     }
   }
 
+  const form = (
+    <div className="ed">
+      <span>Profil</span>
+      <Dropdown value={k.profile} onChange={(profile) => setK({ ...k, profile })} options={(['video', 'audio'] as const).flatMap((kind) => profiles.filter((p) => p.kind === kind).map((p) => ({ value: p.id, label: p.name, detail: p.summary, group: kind === 'video' ? 'Vidéo' : 'Son' })))} />
+      {(other || many) && video && (
+        <>
+          <span>Cadrage</span>
+          <div className="seg">{FRAMES.map(([f, label]) => <button key={f} type="button" aria-pressed={k.framing === f} className={k.framing === f ? 'on' : ''} onClick={() => setK({ ...k, framing: f })}>{label}</button>)}</div>
+        </>
+      )}
+      {servers.length > 0 && (
+        <>
+          <span>Serveur</span>
+          <Dropdown value={k.server} onChange={(server) => setK({ ...k, server })} options={[...servers.map((s) => ({ value: s.id, label: s.name })), { value: '', label: 'Aucun' }]} />
+        </>
+      )}
+      {servers.length > 0 && k.server && (
+        <>
+          <span>Dossier</span>
+          <input className="inp" value={k.dir} onChange={(e) => setK({ ...k, dir: e.target.value })} />
+        </>
+      )}
+    </div>
+  );
   const src = look && m ? `/api/looks/${look.id}` : '';
   return (
     <div className="veil st-modal-back" onPointerDown={() => onClose()}>
-      <form className="dlg" role="dialog" aria-modal="true" aria-label="Extraire" onPointerDown={(e) => e.stopPropagation()} onSubmit={(e) => (e.preventDefault(), void go())}>
-        <h2>Extraire<button type="button" aria-label="Fermer" onClick={() => onClose()}><X size={17} /></button></h2>
+      <form className={`dlg${url && !many ? '' : ' md'}`} role="dialog" aria-modal="true" aria-label="Nouvel extrait" onPointerDown={(e) => e.stopPropagation()} onSubmit={(e) => (e.preventDefault(), void go())}>
+        <h2>Nouvel extrait<button type="button" className="x" aria-label="Fermer" onClick={() => onClose()}><X size={17} /></button></h2>
+        <label className="lnk">
+          <Link2 size={17} />
+          <textarea autoFocus={!link} rows={1} placeholder="Coller un lien" value={link} spellCheck={false} onChange={(e) => setLink(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && e.preventDefault()} />
+        </label>
+        {many && <div className="many">{urls.map((u) => <span key={u}><Link2 size={13} />{u.replace(/^https?:\/\/(www\.)?/, '')}</span>)}</div>}
+        {url && !many && (
         <div className="cols">
           <div>
             <div className="mon">
@@ -172,36 +222,23 @@ export function Extract({ url, sends, onClose }: { url: string; sends: boolean; 
               <b>{clock(out - a)}</b>
             </div>
           </div>
-          <div className="ed">
-            <span>Nom</span>
-            <input className="inp" value={name ?? m?.title ?? ''} disabled={!m} maxLength={200} onChange={(e) => setName(e.target.value)} />
-            <span>Source</span>
-            <div className="src"><Site s={look?.site ?? ''} /><span className="cut">{m?.author || look?.site || url}</span></div>
-            <span>Profil</span>
-            <Dropdown value={k.profile} onChange={(profile) => setK({ ...k, profile })} options={(['video', 'audio'] as const).flatMap((kind) => profiles.filter((p) => p.kind === kind).map((p) => ({ value: p.id, label: p.name, detail: p.summary, group: kind === 'video' ? 'Vidéo' : 'Son' })))} />
-            {other && video && (
-              <>
-                <span>Cadrage</span>
-                <div className="seg">{FRAMES.map(([f, label]) => <button key={f} type="button" aria-pressed={k.framing === f} className={k.framing === f ? 'on' : ''} onClick={() => setK({ ...k, framing: f })}>{label}</button>)}</div>
-              </>
-            )}
-            {servers.length > 0 && (
-              <>
-                <span>Serveur</span>
-                <Dropdown value={k.server} onChange={(server) => setK({ ...k, server })} options={[...servers.map((s) => ({ value: s.id, label: s.name })), { value: '', label: 'Aucun' }]} />
-              </>
-            )}
-            {servers.length > 0 && k.server && (
-              <>
-                <span>Dossier</span>
-                <input className="inp" value={k.dir} onChange={(e) => setK({ ...k, dir: e.target.value })} />
-              </>
-            )}
+          <div>
+            <input className="inp nm" aria-label="Nom" placeholder={m ? 'Nom' : ''} value={name ?? m?.title ?? ''} disabled={!m} maxLength={200} onChange={(e) => setName(e.target.value)} />
+            <dl className={m || error ? '' : 'wait'}>
+              <dt>Source</dt><dd><Site s={look?.site ?? ''} /><span className="cut">{m ? m.author || look?.site : ''}</span></dd>
+              <dt>Publiée</dt><dd>{m && (m.published ? m.published.split('-').reverse().join('/') : '—')}</dd>
+              <dt>Durée</dt><dd>{m && (d ? clock(d) : '—')}</dd>
+              <dt>Définition</dt><dd>{m && (m.video ? (m.width ? [`${m.width}×${m.height}`, m.fps ? `${Math.round(m.fps * 100) / 100} i/s` : ''].filter(Boolean).join(' · ') : '—') : 'Son seul')}</dd>
+              <dt>Poids</dt><dd>{m && (m.bytes ? size(m.bytes) : '—')}</dd>
+            </dl>
+            {form}
           </div>
         </div>
+        )}
+        {many && form}
         <div className="end">
           <button type="button" className="btn" onClick={() => onClose()}>Annuler</button>
-          <button type="submit" className="btn pri" disabled={!m || !!error || sending || !k.profile}><ArrowDownToLine size={15} />Extraire</button>
+          <button type="submit" className="btn pri" disabled={(many ? false : !m || !!error) || sending || !k.profile}><ArrowDownToLine size={15} />{many ? `Extraire ${urls.length} vidéos` : 'Extraire'}</button>
         </div>
       </form>
     </div>

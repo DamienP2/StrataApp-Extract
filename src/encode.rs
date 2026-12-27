@@ -32,6 +32,12 @@ pub struct Info {
     pub pixels: String,
     #[serde(skip)]
     pub container: String,
+    /// Le débit du fichier (bits par seconde ; 0 : pas dit).
+    #[serde(skip)]
+    pub rate: f64,
+    /// Une cadence régulière, des pixels carrés.
+    #[serde(skip)]
+    pub plain: bool,
 }
 
 fn failed(e: Fail) -> String {
@@ -70,11 +76,14 @@ fn info(v: &Value) -> Info {
     let snd = streams.iter().find(|s| s["codec_type"] == "audio");
     let codec = |s: Option<&Value>| s.and_then(|s| s["codec_name"].as_str()).unwrap_or("").to_string();
     let n = |k: &str| pic.and_then(|p| p[k].as_u64()).unwrap_or(0) as u32;
-    let rate = pic
-        .and_then(|p| p["r_frame_rate"].as_str())
-        .and_then(|r| r.split_once('/'))
-        .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
-        .filter(|r| r.is_finite() && *r > 0.0);
+    let rate = |k: &str| {
+        let (a, b) = pic?[k].as_str()?.split_once('/')?;
+        Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?).filter(|r| r.is_finite() && *r > 0.0)
+    };
+    let steady =
+        matches!((rate("r_frame_rate"), rate("avg_frame_rate")), (Some(a), Some(b)) if (a / b - 1.0).abs() < 0.001);
+    let square = pic.and_then(|p| p["sample_aspect_ratio"].as_str()).is_none_or(|s| matches!(s, "1:1" | "0:1"));
+    let rate = rate("r_frame_rate");
     let fields = pic.and_then(|p| p["field_order"].as_str()).is_some_and(|f| !matches!(f, "progressive" | "unknown"));
     let fps = rate.map_or(String::new(), |r| {
         let (r, k) = if fields { (r * 2.0, 'i') } else { (r, 'p') };
@@ -91,6 +100,8 @@ fn info(v: &Value) -> Info {
         duration: sec(&v["format"]).or_else(|| pic.and_then(sec)).unwrap_or(0.0),
         pixels: pic.and_then(|p| p["pix_fmt"].as_str()).unwrap_or("").into(),
         container: v["format"]["format_name"].as_str().unwrap_or("").into(),
+        rate: v["format"]["bit_rate"].as_str().and_then(|r| r.parse().ok()).unwrap_or(0.0),
+        plain: steady && square,
     }
 }
 
@@ -166,13 +177,71 @@ fn filter(p: &Value, framing: Framing) -> String {
     f
 }
 
+/// La valeur d'un réglage du profil (`-b:v`…).
+fn setting<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
+    let l = p["ffmpeg"].as_array()?;
+    l.get(l.iter().position(|a| a == key)? + 1)?.as_str()
+}
+
+/// Le codec de l'image d'un profil, au nom que lui donne ffprobe (vide : ni H.264 ni H.265).
+pub fn codec(p: &Value) -> &'static str {
+    match setting(p, "-c:v") {
+        Some("libx264") => "h264",
+        Some("libx265") => "hevc",
+        _ => "",
+    }
+}
+
+/// « 12M », « 800k » : en bits par seconde.
+fn bits(s: &str) -> Option<f64> {
+    let (n, k) = match s.strip_suffix(['M', 'k']) {
+        Some(n) => (n, if s.ends_with('M') { 1e6 } else { 1e3 }),
+        None => (s, 1.0),
+    };
+    Some(n.parse::<f64>().ok()? * k)
+}
+
+/// L'image est déjà celle du profil (codec, taille, cadence, débit), prise depuis son début : elle
+/// se copie, sans être recompressée. Un débit constant ne se garantit pas en copiant.
+fn already(p: &Value, i: &Info, start: f64) -> bool {
+    let t = picture(p);
+    let most = setting(p, "-maxrate").or_else(|| setting(p, "-b:v")).and_then(bits).unwrap_or(0.0);
+    p["kind"] == "video"
+        && start == 0.0
+        && !i.video.is_empty()
+        && i.video == codec(p)
+        && (i.width, i.height) == (t.w, t.h)
+        && !t.interlaced
+        && p["fps"] == *i.fps
+        && setting(p, "-pix_fmt") == Some(&i.pixels)
+        && setting(p, "-minrate").is_none()
+        && i.plain
+        && i.rate > 0.0
+        && i.rate <= most
+}
+
+/// Les réglages du profil pour une image copiée : ceux du son et du fichier.
+fn copied(p: &Value) -> Vec<String> {
+    let mut o = vec!["-c:v".to_string(), "copy".into()];
+    for k in ["-tag:v", "-c:a", "-b:a", "-ar", "-ac", "-movflags", "-f"] {
+        if let Some(v) = setting(p, k) {
+            o.extend([k.to_string(), v.to_string()]);
+        }
+    }
+    o
+}
+
 /// Les arguments de ffmpeg pour ce profil, sans son filtre d'image : celui d'Extract prend la place.
+/// x264 et x265 au réglage `veryfast` : trois à quatre fois plus vite, au même débit.
 fn output(p: &Value) -> Vec<String> {
     let mut l = p["ffmpeg"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut o = Vec::new();
     while let Some(a) = l.next() {
         if matches!(a, "-vf" | "-filter:v") {
             l.next();
+        } else if a == "-preset" && !codec(p).is_empty() {
+            l.next();
+            o.extend(["-preset".to_string(), "veryfast".into()]);
         } else {
             o.push(a.to_string());
         }
@@ -199,7 +268,8 @@ impl Cut {
     }
 }
 
-fn arguments(p: &Value, src: &Path, i: &Info, cut: (f64, f64), framing: Framing, to: &Path) -> Vec<String> {
+/// `framing` None : l'image est copiée.
+fn arguments(p: &Value, src: &Path, i: &Info, cut: (f64, f64), framing: Option<Framing>, to: &Path) -> Vec<String> {
     let (start, len) = cut;
     let mut a: Vec<String> =
         ["-nostdin", "-hide_banner", "-v", "error", "-progress", "pipe:1", "-y"].map(String::from).to_vec();
@@ -212,14 +282,17 @@ fn arguments(p: &Value, src: &Path, i: &Info, cut: (f64, f64), framing: Framing,
         a.extend(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"].map(String::from));
     }
     if p["kind"] == "video" {
-        a.extend(["-map".into(), "0:v:0".into(), "-vf".into(), filter(p, framing)]);
+        a.extend(["-map".into(), "0:v:0".into()]);
+        if let Some(f) = framing {
+            a.extend(["-vf".into(), filter(p, f)]);
+        }
     }
     a.extend(["-map", if silent { "1:a:0" } else { "0:a:0" }].map(String::from));
     // Le son calé sur l'image, et jamais plus court qu'elle.
     a.extend(["-af", "aresample=async=1:first_pts=0,apad"].map(String::from));
     a.extend(["-t".into(), format!("{len:.3}")]);
-    a.extend(output(p));
-    if p["kind"] == "video" {
+    a.extend(if framing.is_some() { output(p) } else { copied(p) });
+    if p["kind"] == "video" && framing.is_some() {
         for k in ["-color_primaries", "-color_trc", "-colorspace"] {
             a.extend([k.into(), "bt709".into()]);
         }
@@ -248,7 +321,7 @@ pub fn convert(
     framing: Framing,
     to: &Path,
     stop: &AtomicBool,
-    on: impl FnMut(f64),
+    mut on: impl FnMut(f64),
 ) -> Result<(), String> {
     let i = probe(src)?;
     if p["kind"] == "video" && i.video.is_empty() {
@@ -259,8 +332,14 @@ pub fn convert(
     }
     let cut = cut.within(i.duration)?;
     let framing = if same_shape(p, &i) { Framing::Crop } else { framing };
-    let args = arguments(p, src, &i, cut, framing, to);
     let task = format!("Conversion · {}", p["name"].as_str().unwrap_or(""));
+    if already(p, &i, cut.0) {
+        match ffmpeg(&arguments(p, src, &i, cut, None, to), &task, cut.1, stop, &mut on) {
+            Err(e) if !stop.load(std::sync::atomic::Ordering::SeqCst) => tracing::info!("not copied ({e}): converted"),
+            r => return r,
+        }
+    }
+    let args = arguments(p, src, &i, cut, Some(framing), to);
     ffmpeg(&args, &task, cut.1, stop, on)
 }
 
@@ -365,6 +444,59 @@ pub mod tests {
 
     fn has_ffmpeg() -> bool {
         Command::new("ffmpeg").arg("-version").output().is_ok()
+    }
+
+    #[test]
+    fn already_right_is_copied() {
+        let good = Info {
+            video: "h264".into(),
+            audio: "opus".into(),
+            width: 1920,
+            height: 1080,
+            fps: "25p".into(),
+            duration: 4.0,
+            pixels: "yuv420p".into(),
+            rate: 5e6,
+            plain: true,
+            ..Info::default()
+        };
+        assert!(already(&web(), &good, 0.0) && !already(&web(), &good, 1.0));
+        for bad in [
+            Info { video: "av1".into(), ..good.clone() },
+            Info { height: 1088, ..good.clone() },
+            Info { fps: "30p".into(), ..good.clone() },
+            Info { rate: 13e6, ..good.clone() },
+            Info { rate: 0.0, ..good.clone() },
+            Info { plain: false, ..good.clone() },
+        ] {
+            assert!(!already(&web(), &bad, 0.0), "{bad:?}");
+        }
+        assert!(!already(&antenne(), &good, 0.0) && !already(&son(), &good, 0.0));
+        // Pour de vrai : l'image est la même, le son est au profil.
+        let d = dir("copie");
+        let src = d.join("s.mkv");
+        let mut c = Command::new("ffmpeg");
+        c.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=3", "-f", "lavfi", "-i", "sine=d=3"]);
+        c.args(["-c:v", "libx264", "-preset", "ultrafast", "-b:v", "4M", "-maxrate", "5M", "-bufsize", "5M"]);
+        c.args(["-pix_fmt", "yuv420p", "-c:a", "libopus"]).arg(&src);
+        assert!(c.status().unwrap().success());
+        let to = d.join("t.mp4");
+        assert!(already(&web(), &probe(&src).unwrap(), 0.0), "{:?}", probe(&src));
+        convert(&web(), &src, Cut { start: 0.0, end: Some(2.0) }, Framing::Blur, &to, &Default::default(), |_| {})
+            .unwrap();
+        let i = probe(&to).unwrap();
+        assert!(i.plays() && i.audio == "aac" && (i.duration - 2.0).abs() < 0.15, "{i:?}");
+        let first = |f: &Path| {
+            let mut c = Command::new("ffmpeg");
+            c.args(["-v", "error", "-i"]).arg(f).args(["-map", "0:v", "-frames:v", "10", "-f", "framemd5", "-"]);
+            let o = String::from_utf8(c.output().unwrap().stdout).unwrap();
+            o.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| l.rsplit(',').next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(first(&src), first(&to));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

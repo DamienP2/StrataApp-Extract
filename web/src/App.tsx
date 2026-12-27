@@ -1,14 +1,16 @@
-// La page : le lien à coller, les vidéos, et à droite celle qu'on a choisie.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowUpRight, Link2, Play, Search, Settings, TriangleAlert } from 'lucide-react';
+// La page : les extraits (les siens, ceux qu'on partage avec soi), et à droite celui qu'on a choisi.
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowDownToLine, ArrowUpRight, Globe2, Play, Plus, Search, Settings, TriangleAlert, UsersRound } from 'lucide-react';
 import { StatusPill, TopBar, UserMenu, setTheme, toast, type ThemePref } from '@strata/ui';
 import { api, report, said } from './api';
 import { Extract } from './Extract';
 import { connect, useLive } from './live';
 import { Side } from './Side';
+import { Player } from './Player';
+import { Share, shared } from './Share';
 import { Site } from './Site';
 import type { Me, Right, Video } from './types';
-import { clock, hms, last, links, setZone, size, today, when } from './util';
+import { clock, hms, links, setZone, size, when } from './util';
 
 /** L'heure du serveur, dans son fuseau. */
 function Clock({ me }: { me: Me }) {
@@ -24,24 +26,25 @@ function Clock({ me }: { me: Me }) {
 export const WORD = { wait: 'En attente', download: 'Extraction', taken: 'En attente', convert: 'Conversion', ready: '', error: 'Échec' } as const;
 const busy = (v: Video) => v.state !== 'ready' && v.state !== 'error';
 
-function Card({ v, on, pick }: { v: Video; on: boolean; pick: () => void }) {
+function Card({ v, on, pick, play }: { v: Video; on: boolean; pick: () => void; play: () => void }) {
   const [part, speed] = useLive((s) => s.run[v.id]) ?? [0, 0];
   const d = v.state === 'ready' ? v.info.duration : v.end !== null ? v.end - v.start : v.meta.duration - v.start;
   const running = v.state === 'download' || v.state === 'convert';
   return (
-    <button type="button" className={`card ${v.state}${on ? ' on' : ''}`} onClick={pick}>
+    <button type="button" className={`card ${v.state}${on ? ' on' : ''}`} onClick={pick} onDoubleClick={play}>
       <div className="th">
         {v.picture && <img src={`/api/videos/${v.id}/thumb?${v.state}`} alt="" loading="lazy" />}
         {v.state === 'error' && <TriangleAlert className="big" />}
-        {v.state === 'ready' && <span className="hov"><Play size={18} fill="currentColor" /></span>}
+        {v.state === 'ready' && <span className="hov" onClick={play}><Play size={18} fill="currentColor" /></span>}
         {busy(v) && <span className="st">{WORD[v.state]}{running && <b>{Math.round(part * 100)} %</b>}</span>}
+        {v.mine && shared(v) !== 'none' && <span className="shr" title={shared(v) === 'all' ? 'Partagé avec tous' : 'Partagé avec des groupes'}>{shared(v) === 'all' ? <Globe2 size={13} /> : <UsersRound size={13} />}</span>}
         {d > 0 && <time>{clock(d)}</time>}
         {running && <i className="pb"><i style={{ width: `${part * 100}%` }} /></i>}
       </div>
       <b className="tt">{v.name || v.url}</b>
       <span className="mt">
         <Site s={v.site} />
-        <span>{v.meta.author || v.site}</span>
+        <span>{v.mine ? v.meta.author || v.site : v.by}</span>
         {v.state === 'error' ? <em className="ko">{said(v.error)}</em> : <em>{v.state === 'ready' ? when(v.at) : speed > 0 ? `${size(speed)}/s` : ''}</em>}
       </span>
     </button>
@@ -49,21 +52,21 @@ function Card({ v, on, pick }: { v: Video; on: boolean; pick: () => void }) {
 }
 
 const TABS = [
-  ['all', 'Tout', () => true],
-  ['busy', 'En cours', busy],
-  ['ready', 'Prêtes', (v: Video) => v.state === 'ready'],
-  ['error', 'Échecs', (v: Video) => v.state === 'error'],
+  ['mine', 'Mes extraits', (v: Video) => v.mine],
+  ['shared', 'Partagés avec moi', (v: Video) => v.sharedWithMe],
+  ['all', 'Tous', () => true],
 ] as const;
 
 export function App() {
   const [me, setMe] = useState<Me | null>(null);
-  const { connected, loaded, videos, profiles, servers, full } = useLive();
-  const [link, setLink] = useState('');
+  const { connected, loaded, videos, full } = useLive();
+  /** Le texte collé dans la fenêtre « Nouvel extrait » (vide : à coller). */
   const [open, setOpen] = useState<string | null>(null);
-  const [tab, setTab] = useState<(typeof TABS)[number][0]>('all');
+  const [play, setPlay] = useState<string | null>(null);
+  const [share, setShare] = useState<string | null>(null);
+  const [tab, setTab] = useState<(typeof TABS)[number][0]>('mine');
   const [find, setFind] = useState('');
   const [on, setOn] = useState<string | null>(null);
-  const field = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     connect();
@@ -75,6 +78,16 @@ export function App() {
   useEffect(() => {
     if (me?.user.theme) setTheme(me.user.theme as ThemePref);
   }, [me?.user.theme]);
+  // Un lien collé n'importe où dans la page ouvre la fenêtre.
+  useEffect(() => {
+    const paste = (e: ClipboardEvent) => {
+      const text = e.clipboardData?.getData('text') ?? '';
+      if ((e.target as HTMLElement).closest('input, textarea, .veil') || !links(text).length || !me?.rights.includes('extract.create')) return;
+      setOpen(text);
+    };
+    addEventListener('paste', paste);
+    return () => removeEventListener('paste', paste);
+  }, [me]);
   useEffect(() => {
     if (full) toast('Stockage plein', 'error');
   }, [full]);
@@ -88,22 +101,10 @@ export function App() {
 
   if (!me) return null;
   const can = (r: Right) => me.rights.includes(r);
-  const sends = can('extract.send') ? servers : [];
 
-  /** Un lien ouvre la fenêtre ; plusieurs partent avec les derniers réglages. */
-  async function go(text: string) {
-    const l = links(text);
-    const one = l[0] ?? text.trim();
-    if (!one) return field.current?.focus();
-    if (l.length < 2) return setOpen(one);
-    setLink('');
-    const k = last(profiles, sends);
-    let n = 0;
-    for (const url of l) {
-      await api('POST', '/api/videos', { url, profile: k.profile, framing: k.framing, server: k.server, dir: k.dir || today() }).then(() => n++, report);
-    }
-    if (n) toast(`${n} vidéos ajoutées`);
-  }
+  const tabs = TABS.filter(([k]) => k !== 'all' || me.user.admin || can('extract.others'));
+  const played = videos.find((v) => v.id === play);
+  const sharing = videos.find((v) => v.id === share);
 
   return (
     <div className="ex">
@@ -137,31 +138,9 @@ export function App() {
           )}
         </nav>
         <main>
-          {can('extract.create') && (
-            <form className="paste" onSubmit={(e) => (e.preventDefault(), void go(link))}>
-              <label>
-                <Link2 size={18} />
-                <input
-                  ref={field}
-                  autoFocus
-                  placeholder="Coller un lien"
-                  value={link}
-                  onChange={(e) => setLink(e.target.value)}
-                  onPaste={(e) => {
-                    const text = e.clipboardData.getData('text');
-                    if (!links(text).length || link.trim()) return;
-                    e.preventDefault();
-                    if (links(text).length === 1) setLink(links(text)[0]);
-                    void go(text);
-                  }}
-                />
-              </label>
-              <button type="submit" className="btn pri lg"><ArrowDownToLine size={16} />Extraire</button>
-            </form>
-          )}
           <div className="bar">
             <div className="tabs" role="tablist">
-              {TABS.map(([k, label, f]) => (
+              {tabs.map(([k, label, f]) => (
                 <button key={k} type="button" role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
                   {label}<small>{videos.filter(f).length}</small>
                 </button>
@@ -169,26 +148,28 @@ export function App() {
             </div>
             <span className="sp" />
             <label className="find"><Search size={14} /><input placeholder="Rechercher" value={find} onChange={(e) => setFind(e.target.value)} /></label>
+            {can('extract.create') && <button type="button" className="btn pri new" onClick={() => setOpen('')}><Plus size={16} />Nouvel extrait</button>}
           </div>
-          <div className="grid">{loaded && shown.map((v) => <Card key={v.id} v={v} on={v.id === picked?.id} pick={() => setOn(v.id)} />)}</div>
+          <div className="grid">{loaded && shown.map((v) => <Card key={v.id} v={v} on={v.id === picked?.id} pick={() => setOn(v.id)} play={() => v.state === 'ready' && setPlay(v.id)} />)}</div>
         </main>
-        <Side key={picked?.id ?? ''} v={picked} me={me} />
+        <Side key={picked?.id ?? ''} v={picked} me={me} play={() => setPlay(picked!.id)} share={() => setShare(picked!.id)} />
       </div>
-      {open && (
+      {open !== null && (
         <Extract
-          url={open}
+          text={open}
           sends={can('extract.send')}
           onClose={(id) => {
             setOpen(null);
             if (id) {
-              setLink('');
-              setTab('all');
+              setTab('mine');
               setFind('');
               setOn(id);
             }
           }}
         />
       )}
+      {played && <Player v={played} share={played.may.share ? () => (setPlay(null), setShare(played.id)) : undefined} onClose={() => setPlay(null)} />}
+      {sharing && <Share v={sharing} onClose={() => setShare(null)} />}
     </div>
   );
 }

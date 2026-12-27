@@ -10,6 +10,10 @@ export interface Meta {
   duration: number;
   width: number;
   height: number;
+  /** Images par seconde ; 0 : pas dites. */
+  fps: number;
+  /** Le poids annoncé de la vidéo entière, en octets ; 0 : pas dit. */
+  bytes: number;
   video: boolean;
 }
 
@@ -39,6 +43,12 @@ export interface Video {
   by: string;
   /** L'identifiant de qui l'a demandée. */
   owner: string;
+  share: { all: boolean; groups: string[] };
+  /** À moi ; partagé avec moi. */
+  mine: boolean;
+  sharedWithMe: boolean;
+  /** Ce que j'en peux faire. */
+  may: { change: boolean; share: boolean; send: boolean; download: boolean };
   at: number;
   size: number;
   info: { video: string; width: number; height: number; fps: string; duration: number };
@@ -55,12 +65,17 @@ export interface Profile {
   ext: string;
 }
 
+export interface Group {
+  id: string;
+  name: string;
+}
+
 export interface Server {
   id: string;
   name: string;
 }
 
-export type Right = 'extract.create' | 'extract.download' | 'extract.own' | 'extract.all' | 'extract.send' | 'extract.accounts';
+export type Right = 'extract.create' | 'extract.download' | 'extract.own' | 'extract.share' | 'extract.others' | 'extract.send' | 'extract.accounts';
 
 export interface Me {
   user: { id: string; name: string; display: string; admin: boolean; theme: string };

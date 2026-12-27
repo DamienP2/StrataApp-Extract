@@ -36,6 +36,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/videos/{id}", axum::routing::patch(rename).delete(remove))
         .route("/api/videos/{id}/retry", post(retry))
         .route("/api/videos/{id}/send", post(send))
+        .route("/api/videos/{id}/share", axum::routing::put(share))
         .route("/api/videos/{id}/{file}", get(file))
         .route("/api/accounts", get(accounts_list).post(accounts_add))
         .route("/api/accounts/{id}", axum::routing::put(accounts_put).delete(accounts_remove))
@@ -54,16 +55,21 @@ fn need(me: &User, right: &str) -> ApiResult<()> {
     me.can(right).then_some(()).ok_or((StatusCode::FORBIDDEN, "you are not allowed to do this".into()))
 }
 
-/// Renommer et supprimer : la sienne, ou celle d'un autre (d'avant qu'on garde de qui elle est, aussi).
-fn may_change(s: &App, me: &User, id: &str) -> ApiResult<()> {
-    let v = s.videos.get(id).ok_or_else(gone)?;
-    need(me, if v.owner == me.id && me.can(user::OWN) { user::OWN } else { user::ALL })
+/// Une vidéo que cette personne voit ; les autres n'existent pas pour elle.
+fn seen(s: &App, me: &User, id: &str) -> ApiResult<videos::Video> {
+    s.videos.get(id).filter(|v| v.seen(me)).ok_or_else(gone)
+}
+
+/// Refuse le geste que cette personne ne peut pas faire sur cette vidéo.
+fn may(s: &App, me: &User, id: &str, what: impl Fn(videos::May) -> bool) -> ApiResult<()> {
+    let ok = what(seen(s, me, id)?.may(me));
+    ok.then_some(()).ok_or((StatusCode::FORBIDDEN, "you are not allowed to do this".into()))
 }
 
 // ---- le direct -----------------------------------------------------------------------------
 
-/// La liste, les profils et les serveurs du Core.
-fn all(s: &App) -> Value {
+/// Ce que cette personne voit de la liste ; les profils, les serveurs et les groupes du Core.
+fn all(s: &App, me: &User) -> Value {
     let r = s.core.runtime().ok();
     let list = |k: &str| r.as_ref().and_then(|r| r[k].as_array().cloned()).unwrap_or_default();
     let profiles: Vec<Value> = list("profiles")
@@ -75,15 +81,15 @@ fn all(s: &App) -> Value {
         })
         .collect();
     let servers: Vec<Value> = list("sends").iter().map(|x| json!({ "id": x["id"], "name": x["name"] })).collect();
-    json!({ "t": "all", "videos": s.videos.list(), "profiles": profiles, "servers": servers,
+    json!({ "t": "all", "videos": s.videos.seen(me), "profiles": profiles, "servers": servers, "groups": s.core.groups(),
         "core": r.is_some(), "full": s.videos.full() })
 }
 
-async fn live(State(s): State<Arc<App>>, _: User, up: WebSocketUpgrade) -> Response {
-    up.on_upgrade(move |sock| push(s, sock))
+async fn live(State(s): State<Arc<App>>, me: User, up: WebSocketUpgrade) -> Response {
+    up.on_upgrade(move |sock| push(s, me, sock))
 }
 
-async fn push(s: Arc<App>, sock: WebSocket) {
+async fn push(s: Arc<App>, me: User, sock: WebSocket) {
     let (mut tx, mut rx) = sock.split();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -100,13 +106,13 @@ async fn push(s: Arc<App>, sock: WebSocket) {
                 // Relu toutes les 30 s aussi : le Core pouvait ne pas répondre.
                 if v != seen || quiet.is_multiple_of(150) {
                     seen = v;
-                    let a = s.clone();
-                    let Ok(m) = blocking(move || all(&a).to_string()).await else { break };
+                    let (a, me) = (s.clone(), me.clone());
+                    let Ok(m) = blocking(move || all(&a, &me).to_string()).await else { break };
                     if tx.send(Message::Text(m.into())).await.is_err() {
                         break;
                     }
                 }
-                let now = json!({ "t": "run", "p": s.videos.progress() }).to_string();
+                let now = json!({ "t": "run", "p": s.videos.progress(&me) }).to_string();
                 if now != last || quiet.is_multiple_of(25) {
                     if tx.send(Message::Text(now.clone().into())).await.is_err() {
                         break;
@@ -196,7 +202,7 @@ async fn rename(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<Name>,
 ) -> ApiResult<StatusCode> {
-    may_change(&s, &me, &id)?;
+    may(&s, &me, &id, |m| m.change)?;
     let name = videos::clean_name(&b.name);
     if name.is_empty() {
         return Err(bad("give a name"));
@@ -205,12 +211,16 @@ async fn rename(
 }
 
 async fn remove(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
-    may_change(&s, &me, &id)?;
+    may(&s, &me, &id, |m| m.change)?;
     blocking(move || s.videos.remove(&id)).await?.then_some(StatusCode::NO_CONTENT).ok_or_else(gone)
 }
 
 async fn retry(State(s): State<Arc<App>>, me: User, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
     need(&me, user::CREATE)?;
+    let v = seen(&s, &me, &id)?;
+    if !v.mine(&me) {
+        need(&me, user::OTHERS)?;
+    }
     s.videos.retry(&id).then_some(StatusCode::NO_CONTENT).ok_or_else(gone)
 }
 
@@ -227,9 +237,28 @@ async fn send(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<To>,
 ) -> ApiResult<StatusCode> {
-    need(&me, user::SEND)?;
+    may(&s, &me, &id, |m| m.send)?;
     blocking(move || videos::ask_send(&s, &id, &b.server, &b.dir)).await?.map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Partage une vidéo avec tous, avec des groupes, ou plus avec personne.
+async fn share(
+    State(s): State<Arc<App>>,
+    me: User,
+    UrlPath(id): UrlPath<String>,
+    Json(mut b): Json<videos::Share>,
+) -> ApiResult<StatusCode> {
+    may(&s, &me, &id, |m| m.share)?;
+    b.groups.sort();
+    b.groups.dedup();
+    if b.all {
+        b.groups.clear();
+    }
+    if b.groups.len() > 500 || b.groups.iter().any(|g| g.is_empty() || g.len() > 100) {
+        return Err(bad("this group does not exist"));
+    }
+    s.videos.edit(&id, |v| v.share = b).then_some(StatusCode::NO_CONTENT).ok_or_else(gone)
 }
 
 /// Un nom dans un en-tête HTTP (RFC 5987).
@@ -249,10 +278,10 @@ async fn file(
     UrlPath((id, f)): UrlPath<(String, String)>,
     r: Request,
 ) -> ApiResult<Response> {
+    let v = seen(&s, &me, &id)?;
     if f == "file" {
         need(&me, user::DOWNLOAD)?;
     }
-    let v = s.videos.get(&id).ok_or_else(gone)?;
     let dir = s.videos.folder(&v.id);
     let p = match f.as_str() {
         "thumb" => Some(dir.join("thumb.jpg")),

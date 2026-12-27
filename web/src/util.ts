@@ -87,3 +87,16 @@ export function shape(p?: Profile): number {
   const [w, h] = (p?.size ?? '').split('×').map(Number);
   return w && h ? w / h : 16 / 9;
 }
+
+/** La cadence d'un fichier (« 25p », « 50i », « 59.94p ») : ses images par seconde. */
+export function fps(said: string): number {
+  const n = parseFloat(said) || 25;
+  return said.endsWith('i') ? n / 2 : n;
+}
+
+/** « 00:01:08:12 » : heures, minutes, secondes, images. */
+export function timecode(frame: number, rate: number): string {
+  const base = Math.max(1, Math.round(rate));
+  const s = Math.floor(frame / base);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60, frame % base].map((n) => String(n).padStart(2, '0')).join(':');
+}

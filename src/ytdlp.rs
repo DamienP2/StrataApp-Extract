@@ -30,10 +30,15 @@ pub struct Meta {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    /// Images par seconde, et le poids de la vidéo entière en octets (0 : pas dits).
+    pub fps: f64,
+    pub bytes: u64,
     /// Une image, ou seulement du son.
     pub video: bool,
 }
 
+/// Ce que la page a dit, gardé pour ne pas la relire (`--load-info-json`).
+pub const PAGE: &str = "page.json";
 pub const LOGIN: &str = "this page needs an account";
 const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 
@@ -132,10 +137,11 @@ pub struct Ytdlp<'a> {
 }
 
 impl Ytdlp<'_> {
-    /// Lance yt-dlp sur une page, avec le compte de ce site s'il y en a un.
+    /// Lance yt-dlp sur une page (déjà lue : `page`), avec le compte de ce site s'il y en a un.
     fn run(
         &self,
         url: &str,
+        page: Option<&Path>,
         args: &[String],
         stop: &AtomicBool,
         limit: Duration,
@@ -152,7 +158,11 @@ impl Ytdlp<'_> {
         if let Some(l) = &lent {
             c.args(&l.args);
         }
-        c.args(args).arg("--").arg(url);
+        c.args(args);
+        match page.filter(|p| p.is_file()) {
+            Some(p) => c.arg("--load-info-json").arg(p),
+            None => c.arg("--").arg(url),
+        };
         let task = format!("Extraction · {}", crate::site::name(url));
         let r = proc::run(&mut c, &task, stop, Some(limit), line);
         let e = match &r {
@@ -173,7 +183,8 @@ impl Ytdlp<'_> {
         e.map_or(Ok(()), Err)
     }
 
-    /// Lit la page ; son image est écrite dans `dir/thumb.jpg` quand elle en a une.
+    /// Lit la page ; ce qu'elle dit est gardé dans `dir/page.json`, son image dans `dir/thumb.jpg`
+    /// quand elle en a une.
     pub fn look(&self, url: &str, dir: &Path, stop: &AtomicBool) -> Result<Meta, String> {
         let base = dir.join("thumb").to_string_lossy().replace('%', "%%");
         let args = [
@@ -188,12 +199,14 @@ impl Ytdlp<'_> {
         ]
         .map(String::from);
         let mut doc = Value::Null;
-        self.run(url, &args, stop, Duration::from_secs(90), |l| {
+        self.run(url, None, &args, stop, Duration::from_secs(90), |l| {
             if l.starts_with('{') {
                 doc = serde_json::from_str(l).unwrap_or(Value::Null);
             }
         })?;
-        meta(&doc, url)
+        let m = meta(&doc, url)?;
+        let _ = std::fs::write(dir.join(PAGE), doc.to_string());
+        Ok(m)
     }
 
     /// Une petite version que le navigateur sait lire (`dir/preview.mp4`).
@@ -208,12 +221,13 @@ impl Ytdlp<'_> {
             "--merge-output-format",
             "mkv",
             "-N",
-            "4",
+            "8",
             "-o",
             &format!("{base}.%(ext)s"),
         ]
         .map(String::from);
-        self.run(url, &args, stop, Duration::from_secs(3600), |_| {})?;
+        let page = dir.join(PAGE);
+        self.run(url, Some(&page), &args, stop, Duration::from_secs(3600), |_| {})?;
         let src = made(dir, "small").ok_or("nothing was downloaded")?;
         let to = dir.join("preview.mp4");
         encode::preview(&src, &to, stop)?;
@@ -221,19 +235,27 @@ impl Ytdlp<'_> {
         Ok(to)
     }
 
-    /// La vidéo (la meilleure, jusqu'à `lines` lignes) ou son seul son, dans `dir/source.*` ;
+    /// La vidéo (la meilleure, jusqu'à `lines` lignes ; à qualité égale, dans le codec `codec`, plus
+    /// vite converti) ou son seul son, dans `dir/source.*` ; `page` : la page si elle est déjà lue ;
     /// `on` : la part prise (0 à 1) et le débit (octets par seconde).
+    #[allow(clippy::too_many_arguments)]
     pub fn download(
         &self,
         url: &str,
+        page: &Path,
         dir: &Path,
         lines: Option<u32>,
+        codec: &str,
         stop: &AtomicBool,
         mut on: impl FnMut(f64, f64),
     ) -> Result<PathBuf, String> {
         let base = dir.join("source").to_string_lossy().replace('%', "%%");
         let mut args: Vec<String> = match lines {
-            Some(n) => vec!["-f".into(), "bv*+ba/b".into(), "-S".into(), format!("res:{n},+hdr,fps")],
+            Some(n) => vec!["-f".into(), "bv*+ba/b".into(), "-S".into(), {
+                // Un site donne souvent la même image en H.264, VP9 et AV1 : H.264 se lit le plus vite.
+                let codec = if codec == "hevc" { "h265" } else { "h264" };
+                format!("res:{n},+hdr,fps,vcodec:{codec}")
+            }],
             None => vec!["-f".into(), "ba/b".into()],
         };
         args.extend(
@@ -241,7 +263,7 @@ impl Ytdlp<'_> {
                 "--merge-output-format",
                 "mkv",
                 "-N",
-                "4",
+                "16",
                 "--newline",
                 "--progress",
                 "-q",
@@ -252,7 +274,7 @@ impl Ytdlp<'_> {
             ]
             .map(String::from),
         );
-        self.run(url, &args, stop, Duration::from_secs(12 * 3600), |l| {
+        self.run(url, Some(page), &args, stop, Duration::from_secs(12 * 3600), |l| {
             if let Some((p, s)) = progress(l) {
                 on(p, s);
             }
@@ -309,6 +331,9 @@ fn meta(doc: &Value, url: &str) -> Result<Meta, String> {
     let size = |f: &Value| Some((f["width"].as_u64()? as u32, f["height"].as_u64()? as u32));
     let (width, height) =
         size(v).or_else(|| formats.iter().filter_map(size).max_by_key(|(w, h)| w * h)).unwrap_or_default();
+    let n = |v: &Value, k: &str| v[k].as_f64().filter(|n| n.is_finite() && *n > 0.0);
+    let fps = n(v, "fps").or_else(|| formats.iter().filter_map(|f| n(f, "fps")).max_by(f64::total_cmp)).unwrap_or(0.0);
+    let bytes = n(v, "filesize").or_else(|| n(v, "filesize_approx")).unwrap_or(0.0) as u64;
     let day = s("upload_date").or_else(|| s("release_date")).unwrap_or_default();
     let published = match (day.get(..4), day.get(4..6), day.get(6..8)) {
         (Some(y), Some(m), Some(d)) => format!("{y}-{m}-{d}"),
@@ -322,6 +347,8 @@ fn meta(doc: &Value, url: &str) -> Result<Meta, String> {
         duration: v["duration"].as_f64().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
         width,
         height,
+        fps,
+        bytes,
         video,
     })
 }
@@ -372,11 +399,12 @@ mod tests {
     #[test]
     fn what_a_page_says() {
         let f = json!([{ "vcodec": "none" }, { "vcodec": "h264", "width": 720, "height": 1280 }]);
-        let v = json!({ "title": " Un plongeon ", "uploader": "hautvol", "duration": 41.2, "upload_date": "20261225",
+        let v = json!({ "title": " Un plongeon ", "uploader": "hautvol", "duration": 41.2, "fps": 29.97, "filesize_approx": 5e6, "upload_date": "20261225",
             "webpage_url": "https://t/x", "formats": f });
         let m = meta(&v, "https://t/x?a=1").unwrap();
         assert_eq!((m.title.as_str(), m.author.as_str(), m.link.as_str()), ("Un plongeon", "hautvol", "https://t/x"));
         assert_eq!((m.published.as_str(), m.width, m.height, m.video), ("2026-12-25", 720, 1280, true));
+        assert_eq!((m.fps, m.bytes), (29.97, 5_000_000));
         assert_eq!(meta(&json!({ "entries": [null, v] }), "u").unwrap(), m);
         assert!(meta(&json!({ "entries": [] }), "u").is_err() && meta(&Value::Null, "u").is_err());
         let live = json!({ "live_status": "is_live", "formats": [{}] });
